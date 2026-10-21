@@ -5,16 +5,18 @@ in worker threads and never touches Tk."""
 
 from __future__ import annotations
 
+import re
 import sys
 import threading
+import unicodedata
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, font as tkfont, messagebox, ttk
 
-from h2sync import (APP_NAME, Run, Settings, Subsonic, SyncError, eject_device, fmt_bytes,
-                    fmt_duration, list_volumes, load_device_settings, login_token, make_cfg,
-                    normalize_url, plan_worker, playlist_selection, save_device_settings,
-                    selected, server_key, start_execution, volume_label)
+from h2sync import (APP_NAME, Run, Settings, Subsonic, SyncError, album_artist, album_order,
+                    eject_device, fmt_bytes, fmt_duration, list_volumes, load_device_settings,
+                    login_token, make_cfg, normalize_url, nothing_selected, plan_worker,
+                    playlist_selection, save_selection, selected, start_execution, volume_label)
 
 POLL_MS = 200
 RUNNING = ["scrobbles", "organize", "transfer", "covers", "playlists", "cleanup"]
@@ -33,6 +35,12 @@ def dur(s) -> str:
 
 def in_thread(fn, *args):
     threading.Thread(target=fn, args=args, daemon=True).start()
+
+
+def search_key(text) -> str:
+    """Lowercase words only, so "spider-man" finds "Spider‐Man" (Unicode hyphen)."""
+    text = unicodedata.normalize("NFKD", str(text or "")).casefold()
+    return " ".join(re.sub(r"[\W_]+", " ", text).split())
 
 
 class Fonts:
@@ -126,6 +134,12 @@ class Window:
         self.b_playlists = ttk.Button(setup, text="Choose…", command=self.playlist_dialog)
         self.b_playlists.grid(row=2, column=2, sticky="w", padx=(8, 0))
 
+        ttk.Label(setup, text="Albums", style="Key.TLabel").grid(row=3, column=0, sticky="w", padx=(0, 10))
+        self.album_summary = ttk.Label(setup, text="")
+        self.album_summary.grid(row=3, column=1, sticky="w", pady=2)
+        self.b_albums = ttk.Button(setup, text="Choose…", command=self.album_dialog)
+        self.b_albums.grid(row=3, column=2, sticky="w", padx=(8, 0))
+
         self.notes = tk.Label(outer, justify="left", anchor="w", wraplength=800, fg=RED, font=F.strong)
         self.notes.pack(fill="x", pady=(4, 0))
 
@@ -167,6 +181,7 @@ class Window:
         self.tabs.pack(fill="both", expand=True, pady=(10, 0))
         self.trees = {}
         for key, cols in [("Playlists", ("Playlist", "Tracks", "New")),
+                          ("Albums", ("Album", "Tracks", "New")),
                           ("Plays", ("Track", "Played")),
                           ("To copy", ("Track", "Size")),
                           ("Organize", ("From", "To")),
@@ -315,18 +330,28 @@ class Window:
     def refresh_playlist_summary(self):
         if not (self.device and self.server):
             self.playlist_summary.configure(text="—", foreground="gray")
+            self.album_summary.configure(text="—", foreground="gray")
             return
         try:
             sel = playlist_selection(load_device_settings(self.device), self.server)
         except SyncError as exc:
             self.playlist_summary.configure(text=str(exc), foreground=RED)
+            self.album_summary.configure(text="")
             return
         parts = sel["names"] + [f"names matching “{p}”" for p in sel["patterns"]]
         if not parts:
-            self.playlist_summary.configure(text="None chosen for this device yet", foreground=AMBER)
+            self.playlist_summary.configure(text="None chosen for this device yet",
+                                            foreground=AMBER if nothing_selected(sel) else "gray")
         else:
             text = ", ".join(parts)
             self.playlist_summary.configure(text=text if len(text) < 90 else text[:87] + "…", foreground="")
+        a, t = len(sel["albums"]), len(sel["tracks"])
+        if not (a or t):
+            self.album_summary.configure(text="None chosen", foreground="gray")
+        else:
+            self.album_summary.configure(foreground="", text=" · ".join(
+                x for x in (f"{a} whole album{'s' * (a != 1)}" if a else "",
+                            f"{t} single track{'s' * (t != 1)}" if t else "") if x))
 
     def on_device_picked(self, _event=None):
         i = self.device_box.current()
@@ -535,10 +560,8 @@ class Window:
             self.root.after(0, loaded, items, err)
 
         def save():
-            ds2 = load_device_settings(device)
-            ds2["playlists"][server_key(server)] = {"names": sorted(ticked), "patterns": patterns()}
             try:
-                save_device_settings(device, ds2)
+                save_selection(device, server, names=ticked, patterns=patterns())
             except OSError as exc:
                 messagebox.showerror("Couldn't save", str(exc), parent=dlg)
                 return
@@ -552,6 +575,309 @@ class Window:
         dlg.bind("<Escape>", lambda e: dlg.destroy())
         dlg.grab_set()
         in_thread(load)
+
+    def album_dialog(self):
+        """Browse the library as Artist > Album > Track and tick whole albums or
+        single tracks. A whole album also gets tracks added to it later."""
+        if self.phase() not in IDLE or not (self.device and self.server and self.server.get("token")):
+            return
+        device, server = self.device, self.server
+        # The last check already read the library and the device: reuse it, so
+        # the browser opens at once and shows what is on the device and why.
+        run = self.run
+        known = run if (run and run.library is not None and run.plan_data is not None) else None
+        on_device = {sid: e["origin"] for sid, e in known.plan_data["layout"].items()} if known else {}
+        in_playlists: dict[str, list[str]] = {}
+        if known:
+            for name, ids in known.plan_data["playlist_tracks"].items():
+                for sid in ids:
+                    in_playlists.setdefault(sid, []).append(name)
+
+        dlg = tk.Toplevel(self.root)
+        dlg.title(f"Albums for {volume_label(device)}")
+        dlg.transient(self.root)
+        dlg.geometry("820x680")
+        frm = ttk.Frame(dlg, padding=16)
+        frm.pack(fill="both", expand=True)
+        ttk.Label(frm, wraplength=780, justify="left",
+                  text=f"Albums and tracks from {server['name']} to keep on {volume_label(device)}. "
+                       "Click the box to tick a whole album (tracks added to it later come along too), "
+                       "or open an album and tick single tracks.").pack(anchor="w")
+        bar = ttk.Frame(frm)
+        bar.pack(fill="x", pady=(8, 4))
+        ttk.Label(bar, text="Search").pack(side="left")
+        query = ttk.Entry(bar)
+        query.pack(side="left", fill="x", expand=True, padx=(6, 10))
+        only_mine = tk.BooleanVar(value=False)
+        ttk.Checkbutton(bar, text="Only chosen or on the device", variable=only_mine).pack(side="left")
+
+        tf = ttk.Frame(frm)
+        tf.pack(fill="both", expand=True, pady=(4, 8))
+        tree = ttk.Treeview(tf, columns=("on", "info", "size"), show="tree headings", height=18)
+        tree.heading("#0", text="Artist / Album / Track")
+        tree.heading("on", text="")
+        tree.heading("info", text="")
+        tree.heading("size", text="Size")
+        tree.column("#0", width=380)
+        tree.column("on", width=36, anchor="center", stretch=False)
+        tree.column("info", width=260)
+        tree.column("size", width=80, anchor="e", stretch=False)
+        sb = ttk.Scrollbar(tf, command=tree.yview)
+        tree.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        tree.pack(fill="both", expand=True)
+        status = ttk.Label(frm, text="Loading the library…", style="Detail.TLabel")
+        status.pack(anchor="w")
+        btns = ttk.Frame(frm)
+        btns.pack(anchor="e", pady=(8, 0))
+
+        sel = playlist_selection(load_device_settings(device), server)
+        whole: set[str] = set(sel["albums"])
+        tracks: set[str] = set(sel["tracks"])
+        lib = {"songs": {}, "albums": {}, "artists": {}}  # filled once the library is in
+
+        def chosen(song) -> bool:
+            return song.get("albumId") in whole or song["id"] in tracks
+
+        def album_mark(key) -> str:
+            if key in whole:
+                return "☑"
+            songs = lib["albums"][key]["songs"]
+            n = sum(1 for s in songs if s["id"] in tracks)
+            return "☑" if n and n == len(songs) else "◐" if n else "☐"
+
+        def album_info(key) -> str:
+            songs = lib["albums"][key]["songs"]
+            parts = []
+            if key in whole:
+                parts.append("whole album")
+            else:
+                n = sum(1 for s in songs if s["id"] in tracks)
+                if n:
+                    parts.append(f"{n} of {len(songs)} chosen")
+            pl = sum(1 for s in songs if s["id"] in in_playlists)
+            if pl:
+                parts.append(f"{pl} in playlists")
+            dev = sum(1 for s in songs if s["id"] in on_device)
+            if dev:
+                parts.append(f"{dev} of {len(songs)} on device")
+            return " · ".join(parts)
+
+        def track_info(song) -> str:
+            parts = []
+            names = in_playlists.get(song["id"])
+            if names:
+                parts.append("in " + ", ".join(names[:2]) + (f" +{len(names) - 2}" if len(names) > 2 else ""))
+            origin = on_device.get(song["id"])
+            if origin:
+                parts.append("your own copy" if origin == "keep" else "on device")
+            return " · ".join(parts)
+
+        def artist_mark(artist) -> str:
+            marks = {album_mark(k) for k in lib["artists"][artist]}
+            return "☑" if marks == {"☑"} else "☐" if marks == {"☐"} else "◐"
+
+        def redraw(artist):
+            iid = "ar:" + artist
+            if not tree.exists(iid):
+                return
+            tree.set(iid, "on", artist_mark(artist))
+            for key in lib["artists"][artist]:
+                aid = "al:" + key
+                if not tree.exists(aid):
+                    continue
+                tree.set(aid, "on", album_mark(key))
+                tree.set(aid, "info", album_info(key))
+                for s in lib["albums"][key]["songs"]:
+                    if tree.exists("tr:" + s["id"]):
+                        tree.set("tr:" + s["id"], "on", "☑" if chosen(s) else "☐")
+            update_status()
+
+        def set_album(key, on: bool):
+            ids = {s["id"] for s in lib["albums"][key]["songs"]}
+            tracks.difference_update(ids)
+            whole.discard(key)
+            if on:
+                if lib["albums"][key]["real"]:
+                    whole.add(key)
+                else:
+                    tracks.update(ids)
+
+        def toggle(iid):
+            kind, _, ref = iid.partition(":")
+            if kind == "ar":
+                on = artist_mark(ref) != "☑"
+                for key in lib["artists"][ref]:
+                    set_album(key, on)
+                redraw(ref)
+            elif kind == "al":
+                set_album(ref, album_mark(ref) != "☑")
+                redraw(lib["albums"][ref]["artist"])
+            elif kind == "tr":
+                song = lib["songs"][ref]
+                key = album_key(song)
+                album = lib["albums"][key]
+                ids = {s["id"] for s in album["songs"]}
+                if chosen(song):
+                    if key in whole:
+                        whole.discard(key)
+                        tracks.update(ids)
+                    tracks.discard(ref)
+                else:
+                    tracks.add(ref)
+                    # Every track ticked one by one is the whole album.
+                    if album["real"] and ids <= tracks:
+                        set_album(key, True)
+                redraw(album["artist"])
+
+        def album_key(song) -> str:
+            return song.get("albumId") or f"?{album_artist(song)}\t{song.get('album')}"
+
+        def fill_tracks(key):
+            aid = "al:" + key
+            if tree.get_children(aid) and not tree.get_children(aid)[0].startswith("tr:"):
+                tree.delete(*tree.get_children(aid))
+            if tree.get_children(aid):
+                return
+            for s in lib["albums"][key]["songs"]:
+                n = f"{int(s['track']):02d}  " if s.get("track") else ""
+                tree.insert(aid, "end", "tr:" + s["id"], text=f"{n}{s.get('title') or s['id']}",
+                            values=("☑" if chosen(s) else "☐", track_info(s), fmt_bytes(int(s.get("size") or 0))))
+
+        def on_open(_event=None):
+            iid = tree.focus()
+            if iid.startswith("al:"):
+                fill_tracks(iid[3:])
+
+        def build(*_):
+            tree.delete(*tree.get_children())
+            words = search_key(query.get()).split()
+            mine = only_mine.get()
+            shown = opened = 0
+            for artist in sorted(lib["artists"], key=str.casefold):
+                keys = []
+                for key in lib["artists"][artist]:
+                    album = lib["albums"][key]
+                    if mine and not (album_mark(key) != "☐" or any(s["id"] in on_device for s in album["songs"])):
+                        continue
+                    track_hit = False
+                    if words:
+                        head = album["search"]
+                        if not all(w in head for w in words):
+                            if not all(any(w in t for t in album["titles"]) or w in head for w in words):
+                                continue
+                            track_hit = True
+                    keys.append((key, track_hit))
+                if not keys:
+                    continue
+                arid = "ar:" + artist
+                tree.insert("", "end", arid, text=artist, values=(artist_mark(artist), "", ""),
+                            open=bool(words) and len(keys) <= 20)
+                for key, track_hit in keys:
+                    album = lib["albums"][key]
+                    title = album["name"] + (f" ({album['year']})" if album["year"] else "")
+                    tree.insert(arid, "end", "al:" + key, text=title,
+                                values=(album_mark(key), album_info(key), fmt_bytes(album["size"])))
+                    tree.insert("al:" + key, "end", "pending:" + key, text="…")
+                    if track_hit and opened < 30:
+                        fill_tracks(key)
+                        tree.item("al:" + key, open=True)
+                        opened += 1
+                    shown += 1
+                if shown > 3000:
+                    break
+            update_status(shown)
+
+        def update_status(shown=None):
+            if shown is not None:
+                update_status.shown = shown
+            songs = lib["songs"].values()
+            picked = [s for s in songs if chosen(s)]
+            new = [s for s in picked if s["id"] not in on_device and s["id"] not in in_playlists]
+            text = (f"{len(whole)} whole album{'s' * (len(whole) != 1)} · {len(tracks)} single "
+                    f"track{'s' * (len(tracks) != 1)} chosen")
+            if known:
+                text += f" · {fmt_bytes(sum(int(s.get('size') or 0) for s in new))} more to copy"
+            else:
+                text += " · press Check again first to see what is already on the device"
+            text += f"      {update_status.shown} albums shown · ☑ chosen  ◐ some tracks"
+            status.configure(text=text, foreground="gray")
+        update_status.shown = 0
+
+        def loaded(songs, err):
+            if err:
+                status.configure(text=err, foreground=RED)
+                return
+            for s in songs:
+                lib["songs"][s["id"]] = s
+                key = album_key(s)
+                album = lib["albums"].get(key)
+                if album is None:
+                    artist = album_artist(s) or "Unknown Artist"
+                    album = lib["albums"][key] = {
+                        "artist": artist, "name": s.get("album") or "Unknown Album", "year": s.get("year"),
+                        "real": bool(s.get("albumId")), "songs": [], "size": 0}
+                    lib["artists"].setdefault(artist, []).append(key)
+                album["songs"].append(s)
+                album["size"] += int(s.get("size") or 0)
+            for album in lib["albums"].values():
+                album["songs"].sort(key=album_order)
+                album["search"] = search_key(f"{album['artist']} {album['name']}")
+                album["titles"] = [search_key(f"{s.get('title')} {s.get('artist')}") for s in album["songs"]]
+            for keys in lib["artists"].values():
+                keys.sort(key=lambda k: (lib["albums"][k]["year"] or 0, lib["albums"][k]["name"].casefold()))
+            only_mine.set(bool(whole or tracks))
+            build()
+            query.focus_set()
+
+        def load():
+            try:
+                songs, err = Subsonic(server).all_songs(), None
+            except SyncError as exc:
+                songs, err = [], str(exc)
+            self.root.after(0, loaded, songs, err)
+
+        def on_click(event):
+            iid = tree.identify_row(event.y)
+            if iid and tree.identify_column(event.x) == "#1" and not iid.startswith("pending:"):
+                toggle(iid)
+                return "break"
+
+        def on_space(_event):
+            for iid in tree.selection():
+                if not iid.startswith("pending:"):
+                    toggle(iid)
+            return "break"
+
+        pending = {"job": None}
+
+        def on_query(_event=None):
+            if pending["job"]:
+                dlg.after_cancel(pending["job"])
+            pending["job"] = dlg.after(250, build)
+
+        def save():
+            try:
+                save_selection(device, server, albums=whole, tracks=tracks)
+            except OSError as exc:
+                messagebox.showerror("Couldn't save", str(exc), parent=dlg)
+                return
+            dlg.destroy()
+            self.restart()
+
+        tree.bind("<Button-1>", on_click)
+        tree.bind("<space>", on_space)
+        tree.bind("<<TreeviewOpen>>", on_open)
+        query.bind("<KeyRelease>", on_query)
+        only_mine.trace_add("write", lambda *_: build() if lib["songs"] else None)
+        ttk.Button(btns, text="Cancel", command=dlg.destroy).pack(side="left", padx=(0, 6))
+        ttk.Button(btns, text="Save", command=save, default="active").pack(side="left")
+        dlg.bind("<Escape>", lambda e: dlg.destroy())
+        dlg.grab_set()
+        if known:
+            loaded(known.library, None)
+        else:
+            in_thread(load)
 
     # ------------------------------------------------ actions
 
@@ -638,7 +964,7 @@ class Window:
             self.root.title(base_title)
 
         busy = ph not in IDLE
-        for w in (self.b_browse, self.b_edit_server, self.b_add_server, self.b_playlists):
+        for w in (self.b_browse, self.b_edit_server, self.b_add_server, self.b_playlists, self.b_albums):
             w.state(["disabled"] if busy else ["!disabled"])
         for box in (self.device_box, self.server_box):
             box.state(["disabled"] if busy else ["!disabled", "readonly"])
@@ -646,6 +972,7 @@ class Window:
             self.b_edit_server.state(["disabled"])
         if not (self.device and self.server and self.server.get("token")):
             self.b_playlists.state(["disabled"])
+            self.b_albums.state(["disabled"])
 
         name = self.device_name()
         notes = []
@@ -661,8 +988,10 @@ class Window:
             notes.append(st["error"])
         info = []
         if ph == "ready" and p:
-            if not (p["selection"]["names"] or p["selection"]["patterns"]):
-                info.append("No playlists chosen for this device: press Choose… next to Playlists.")
+            if nothing_selected(p["selection"]):
+                info.append("Nothing chosen for this device yet: press Choose… next to Playlists or Albums.")
+            if p.get("missing_picks"):
+                info.append(f"{p['missing_picks']} chosen albums or tracks are no longer on the server.")
             if not p["rockbox"]:
                 info.append(f"{name} has no .rockbox folder, so there are no plays to send.")
             elif not p["scrobbles"]["logging"]:
@@ -736,7 +1065,7 @@ class Window:
         self._set(self.ptile["Tracks to copy"], str(p["downloads"]),
                   fmt_bytes(p["download_bytes"]) + (f" · about {fmt_duration(p['estimate_s'])}" if p["estimate_s"] else ""))
         self._set(self.ptile["Already on device"], f"{p['on_device']} / {p['tracks_total']}",
-                  f"playlist tracks · {p['kept_files']} library files kept")
+                  f"chosen tracks · {p['kept_files']} library files kept")
         self._set(self.ptile["Files to organize"], str(p["moves"]),
                   "into /Music/Artist/Album (Year)" if p["moves"] else "layout is already standard")
         self._set(self.ptile["To remove"], str(p["deletions"] + p["duplicates"] + len(p["stale_playlists"])),
@@ -755,10 +1084,12 @@ class Window:
             self.tabs.tab(tree.master, text=title)
 
         fill("Playlists", [(x["name"], x["tracks"], x["new"] or "") for x in p["playlists"]])
+        fill("Albums", [(x["name"] + ("" if x["whole"] else "  · some tracks"), x["tracks"], x["new"] or "")
+                        for x in p["albums"]])
         fill("Plays", [(x["label"], x["when"]) for x in s["items"]], s["pending"])
         fill("To copy", [(x["label"], fmt_bytes(x["size"])) for x in p["download_items"]], p["downloads"])
         fill("Organize", [(x["from"], x["to"]) for x in p["move_items"]], p["moves"])
-        fill("Remove", [(x["label"], "no longer in a playlist") for x in p["deletion_items"]]
+        fill("Remove", [(x["label"], "no longer chosen") for x in p["deletion_items"]]
              + [(x["path"], "duplicate copy") for x in p["duplicate_items"]], p["deletions"] + p["duplicates"])
         fill("Not on server", [(x,) for x in p["unmatched_items"]], p["unmatched_files"])
 

@@ -12,10 +12,12 @@ A sync run, in order:
        /Music/<Album Artist>/<Album> (<Year>)/<NN> - <Title>.<ext>
    Files you copied yourself become "keep" files: never deleted by H2Sync.
    Files that match nothing on the server are left where they are.
-3. Transfer. Songs in the chosen playlists that are not on the device are
-   downloaded (original files) into the standard layout.
-4. Covers, playlists (/Playlists/<name>.m3u8) and cleanup: synced files that no
-   chosen playlist uses any more are deleted, as are byte-identical
+3. Transfer. Songs in the chosen playlists, the chosen albums (every track,
+   including ones added to the album later) and the single chosen tracks that
+   are not on the device are downloaded (original files) into the standard
+   layout.
+4. Covers, playlists (/Playlists/<name>.m3u8) and cleanup: synced files that
+   nothing chosen uses any more are deleted, as are byte-identical
    duplicates of songs already in the layout.
 
 Nothing is changed until a run is confirmed (UI button, or the CLI prompt).
@@ -29,7 +31,7 @@ Usage:
   h2sync.py [ui]                  window: pick device and server, plan, sync
   h2sync.py sync [--yes]          same run in the terminal
   h2sync.py plan                  print the plan and exit
-  h2sync.py list                  server playlists and which ones sync
+  h2sync.py list                  server playlists and albums, and which ones sync
 Options: --home DIR, --device PATH, --server NAME
 """
 
@@ -96,7 +98,8 @@ DEVICE_DEFAULTS = {
     "device_clock": "local",
     "min_play_fraction": 0.5,
     "min_play_seconds": 240,
-    "playlists": {},  # server key -> {"names": [...], "patterns": [...]}
+    # server key -> {"names": [...], "patterns": [...], "albums": [album ids], "tracks": [song ids]}
+    "playlists": {},
 }
 
 
@@ -202,9 +205,27 @@ def save_device_settings(device: Path, data: dict) -> None:
     write_json(device / DEVICE_SETTINGS_REL, data)
 
 
+SELECTION_KEYS = ("names", "patterns", "albums", "tracks")
+
+
 def playlist_selection(device_settings: dict, server: dict) -> dict:
+    """What this device keeps from this server: playlists by name or name
+    pattern, whole albums by id, and single tracks by song id."""
     sel = device_settings["playlists"].get(server_key(server)) or {}
-    return {"names": list(sel.get("names", [])), "patterns": list(sel.get("patterns", []))}
+    return {k: list(sel.get(k, [])) for k in SELECTION_KEYS}
+
+
+def save_selection(device: Path, server: dict, **changes) -> None:
+    """Updates part of the selection; the parts not given are kept."""
+    ds = load_device_settings(device)
+    sel = playlist_selection(ds, server)
+    sel.update({k: sorted(set(v)) if k != "patterns" else list(v) for k, v in changes.items()})
+    ds["playlists"][server_key(server)] = sel
+    save_device_settings(device, ds)
+
+
+def nothing_selected(selection: dict) -> bool:
+    return not any(selection.get(k) for k in SELECTION_KEYS)
 
 
 def selected(name: str, selection: dict) -> bool:
@@ -324,6 +345,14 @@ def fmt_duration(seconds: float | None) -> str:
 
 def song_label(song: dict) -> str:
     return f"{song.get('artist') or 'Unknown'} - {song.get('title') or song.get('id')}"
+
+
+def album_label(song: dict) -> str:
+    return f"{album_artist(song) or 'Unknown'} - {song.get('album') or 'Unknown Album'}"
+
+
+def album_order(song: dict) -> tuple:
+    return (int(song.get("discNumber") or 1), int(song.get("track") or 0), (song.get("title") or "").lower())
 
 
 # ================================================================ device paths
@@ -728,6 +757,7 @@ class Run:
         self.listeners: list = []
         self.plan_data: dict | None = None
         self.manifest: dict | None = None
+        self.library: list[dict] | None = None
         self.state = {
             "version": 0,
             "phase": "planning",
@@ -790,6 +820,7 @@ class Run:
 
         self.update(step=f"Reading the library on {self.api.host}")
         library = self.api.all_songs()
+        self.library = library
         by_id = {s["id"]: s for s in library}
         by_size: dict[tuple[int, str], list[dict]] = collections.defaultdict(list)
         for song in library:
@@ -805,6 +836,16 @@ class Run:
             playlist_tracks[pl["name"]] = [e["id"] for e in entries]
             for e in entries:
                 wanted.setdefault(e["id"], by_id.get(e["id"], e))
+
+        # Albums are kept whole by id, so tracks added to one later come along;
+        # single tracks by song id. Ids no longer in the library are skipped.
+        sel = cfg["selection"]
+        whole = set(sel["albums"])
+        picked = [s for s in library if s.get("albumId") in whole]
+        picked += [by_id[t] for t in sel["tracks"] if t in by_id and by_id[t].get("albumId") not in whole]
+        missing_picks = len(set(sel["tracks"]) - by_id.keys()) + len(whole - {s.get("albumId") for s in picked})
+        for song in picked:
+            wanted.setdefault(song["id"], song)
 
         self.update(step="Scanning the device")
         manifest = load_manifest(device)
@@ -893,6 +934,15 @@ class Run:
         } for name, ids in playlist_tracks.items()]
         stale_playlists = [{"name": n, "file": f} for n, f in manifest["playlists"].items()
                            if n not in playlist_tracks]
+        by_album: dict[str, list[dict]] = collections.defaultdict(list)
+        for song in picked:
+            by_album[song.get("albumId") or song["id"]].append(song)
+        albums = sorted(({
+            "name": album_label(songs[0]),
+            "whole": songs[0].get("albumId") in whole,
+            "tracks": len(songs),
+            "new": sum(1 for s in songs if s["id"] not in layout),
+        } for songs in by_album.values()), key=lambda a: a["name"].lower())
 
         # Plays from the playback log. Paths may be from before this run's
         # moves, so every old and new path maps to its song.
@@ -939,6 +989,8 @@ class Run:
             "library_songs": len(library),
             "selection": cfg["selection"],
             "playlists": playlists,
+            "albums": albums,
+            "missing_picks": missing_picks,
             "stale_playlists": stale_playlists,
             "tracks_total": len(wanted),
             "on_device": sum(1 for sid in wanted if sid in layout),
@@ -1316,7 +1368,12 @@ def print_plan(state: dict) -> None:
     ]
     if plan["moves"]:
         rows.append(("Organize", f"{plan['moves']} files move into /Music/<Album Artist>/<Album> (<Year>)/"))
-    rows.append(("Playlists", f"{len(plan['playlists'])} · {plan['tracks_total']} tracks · {plan['on_device']} already on the device"))
+    whole = sum(1 for a in plan["albums"] if a["whole"])
+    rows.append(("Chosen", f"{len(plan['playlists'])} playlists · {whole} albums · "
+                 f"{sum(a['tracks'] for a in plan['albums'] if not a['whole'])} single tracks · "
+                 f"{plan['tracks_total']} tracks in all · {plan['on_device']} already on the device"))
+    if plan["missing_picks"]:
+        rows.append(("Note", f"{plan['missing_picks']} chosen albums or tracks are no longer on the server"))
     rows.append(("Copy", f"{plan['downloads']} tracks · {fmt_bytes(plan['download_bytes'])}"
                  + (f" · about {fmt_duration(plan['estimate_s'])}" if plan["estimate_s"] else "")))
     if plan["deletions"] or plan["duplicates"] or plan["stale_playlists"]:
@@ -1445,9 +1502,21 @@ def main() -> int:
         api = Subsonic(server)
         device = default_device(settings, args.device)
         if args.command == "list":
-            sel = playlist_selection(load_device_settings(device), server) if device else {"names": [], "patterns": []}
+            sel = (playlist_selection(load_device_settings(device), server) if device
+                   else {k: [] for k in SELECTION_KEYS})
             for p in sorted(api.playlists(), key=lambda p: p["name"].lower()):
                 print(f"{'*' if selected(p['name'], sel) else ' '} {p['name']}  ({p.get('songCount', 0)} songs)")
+            if sel["albums"] or sel["tracks"]:
+                songs = api.all_songs()
+                whole, tracks = set(sel["albums"]), set(sel["tracks"])
+                groups: dict[str, list[dict]] = collections.defaultdict(list)
+                for s in songs:
+                    if s.get("albumId") in whole or s["id"] in tracks:
+                        groups[s.get("albumId") or s["id"]].append(s)
+                print("\nAlbums:")
+                for g in sorted(groups.values(), key=lambda g: album_label(g[0]).lower()):
+                    what = "whole album" if g[0].get("albumId") in whole else f"{len(g)} tracks"
+                    print(f"* {album_label(g[0])}  ({what})")
             print(f"\n* = chosen for {device}")
             return 0
         if not device:
