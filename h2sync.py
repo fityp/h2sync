@@ -973,6 +973,9 @@ class Run:
                               "when": datetime.fromtimestamp(utc).strftime("%a %d %b %H:%M"),
                               "label": song_label(by_id.get(sid, {"id": sid}))})
 
+        device_albums = self._device_albums(library, by_id, wanted, layout, downloads, deletions,
+                                            playlist_tracks, picked, whole, unmatched_files)
+
         download_bytes = sum(d["size"] for d in downloads)
         freed = sum(d["size"] for d in deletions) + sum(d["size"] for d in duplicates)
         estimate = (download_bytes / write_bps + len(downloads) * PER_FILE_OVERHEAD_S) if write_bps else None
@@ -990,6 +993,7 @@ class Run:
             "selection": cfg["selection"],
             "playlists": playlists,
             "albums": albums,
+            "device_albums": device_albums,
             "missing_picks": missing_picks,
             "stale_playlists": stale_playlists,
             "tracks_total": len(wanted),
@@ -1022,6 +1026,57 @@ class Run:
         }
         self.update(plan=plan, phase="ready", step="Ready")
         return plan
+
+    def _device_albums(self, library, by_id, wanted, layout, downloads, deletions,
+                       playlist_tracks, picked, whole, unmatched_files) -> list[dict]:
+        """Every album on the device, now and after this sync, and why it is there.
+        Files the server doesn't have are grouped by their folder.
+
+        One album can have several ids on the server (aurral's playlist copies
+        live in a library of their own), so albums are grouped by artist, title
+        and year, and the fullest copy gives the track count."""
+        def name_of(song) -> str:
+            return album_label(song) + (f" ({song['year']})" if song.get("year") else "")
+
+        def group_of(song) -> str:
+            return unicodedata.normalize("NFKC", name_of(song)).casefold()
+
+        titles: dict[str, set[str]] = collections.defaultdict(set)
+        for s in library:
+            titles[group_of(s)].add(unicodedata.normalize("NFKC", s.get("title") or s["id"]).casefold())
+        album_size = {g: len(t) for g, t in titles.items()}
+        coming = {d["id"] for d in downloads}
+        going = {d["id"] for d in deletions}
+        in_playlists = {sid for ids in playlist_tracks.values() for sid in ids}
+        picked_ids = {s["id"] for s in picked}
+        groups: dict[str, dict] = {}
+        for sid in set(layout) | coming:
+            song = by_id.get(sid) or wanted.get(sid)
+            if not song:
+                continue
+            key = group_of(song)
+            g = groups.setdefault(key, {"song": song, "on": 0, "after": 0, "why": set()})
+            if sid in layout:
+                g["on"] += 1
+                if layout[sid]["origin"] == "keep":
+                    g["why"].add("your own files")
+            if sid in coming or (sid in layout and sid not in going):
+                g["after"] += 1
+            if sid in in_playlists:
+                g["why"].add("playlists")
+            if sid in picked_ids:
+                g["why"].add("whole album chosen" if song.get("albumId") in whole else "tracks chosen")
+        order = ["whole album chosen", "tracks chosen", "playlists", "your own files"]
+        rows = []
+        for key, g in groups.items():
+            rows.append({"name": name_of(g["song"]), "on": g["on"], "after": g["after"],
+                         "total": album_size.get(key) or g["after"] or g["on"],
+                         "why": ", ".join(w for w in order if w in g["why"]), "on_server": True})
+        folders = collections.Counter(rel.rsplit("/", 1)[0] if "/" in rel else "/" for rel in unmatched_files)
+        for folder, n in folders.items():
+            rows.append({"name": folder, "on": n, "after": n, "total": None,
+                         "why": "not on the server (left as is)", "on_server": False})
+        return sorted(rows, key=lambda r: (not r["on_server"], r["name"].casefold()))
 
     # ------------------------------------------------ execution
 

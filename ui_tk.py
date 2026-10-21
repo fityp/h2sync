@@ -181,7 +181,7 @@ class Window:
         self.tabs.pack(fill="both", expand=True, pady=(10, 0))
         self.trees = {}
         for key, cols in [("Playlists", ("Playlist", "Tracks", "New")),
-                          ("Albums", ("Album", "Tracks", "New")),
+                          ("Albums", ("Album", "On card", "After sync", "Why")),
                           ("Plays", ("Track", "Played")),
                           ("To copy", ("Track", "Size")),
                           ("Organize", ("From", "To")),
@@ -277,7 +277,7 @@ class Window:
         tree = ttk.Treeview(frame, columns=cols, show="headings", height=8)
         for c in cols:
             tree.heading(c, text=c)
-            numeric = c in ("Tracks", "New", "Size", "Played")
+            numeric = c in ("Tracks", "New", "Size", "Played", "On card", "After sync")
             tree.column(c, anchor="e" if numeric else "w", stretch=not numeric,
                         width=110 if numeric else 300)
         sb = ttk.Scrollbar(frame, command=tree.yview)
@@ -826,7 +826,7 @@ class Window:
                 album["titles"] = [search_key(f"{s.get('title')} {s.get('artist')}") for s in album["songs"]]
             for keys in lib["artists"].values():
                 keys.sort(key=lambda k: (lib["albums"][k]["year"] or 0, lib["albums"][k]["name"].casefold()))
-            only_mine.set(bool(whole or tracks))
+            only_mine.set(bool(whole or tracks or on_device))
             build()
             query.focus_set()
 
@@ -1084,8 +1084,23 @@ class Window:
             self.tabs.tab(tree.master, text=title)
 
         fill("Playlists", [(x["name"], x["tracks"], x["new"] or "") for x in p["playlists"]])
-        fill("Albums", [(x["name"] + ("" if x["whole"] else "  · some tracks"), x["tracks"], x["new"] or "")
-                        for x in p["albums"]])
+        def of(n, total):
+            return f"{n} / {total}" if total else str(n)
+        fill("Albums", [(x["name"], of(x["on"], x["total"]), of(x["after"], x["total"]), x["why"])
+                        for x in p["device_albums"]])
+        rows = p["device_albums"]
+        server_rows = [x for x in rows if x["on_server"]]
+        complete = sum(1 for x in server_rows if x["total"] and x["on"] >= x["total"])
+        foreign = len(rows) - len(server_rows)
+        summary = [f"{len(server_rows)} on the card ({complete} complete)"]
+        if foreign:
+            summary.append(f"{foreign} folders not on the server")
+        whole = sum(1 for a in p["albums"] if a["whole"])
+        single = sum(a["tracks"] for a in p["albums"] if not a["whole"])
+        if whole or single:
+            summary.append(" and ".join(x for x in (f"{whole} chosen whole" if whole else "",
+                                                     f"{single} single tracks chosen" if single else "") if x))
+        self.album_summary.configure(text=" · ".join(summary), foreground="")
         fill("Plays", [(x["label"], x["when"]) for x in s["items"]], s["pending"])
         fill("To copy", [(x["label"], fmt_bytes(x["size"])) for x in p["download_items"]], p["downloads"])
         fill("Organize", [(x["from"], x["to"]) for x in p["move_items"]], p["moves"])
