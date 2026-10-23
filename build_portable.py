@@ -14,6 +14,7 @@ import hashlib
 import io
 import json
 import shutil
+import subprocess
 import sys
 import tarfile
 import urllib.request
@@ -92,6 +93,7 @@ def build() -> None:
     portable = SRC / "portable"
     shutil.copy2(portable / "launch.sh", DIST / "app" / "launch.sh")
     shutil.copytree(portable / "H2Sync.app", DIST / "H2Sync.app")
+    build_mac_launcher(portable / "launcher.c", DIST / "H2Sync.app" / "Contents" / "MacOS" / "H2Sync")
     for name in ("Start H2Sync (Linux).sh", "Start H2Sync (Windows).cmd", "README.txt"):
         shutil.copy2(portable / name, DIST / name)
     # No trailing newline: Windows' `set /p` reads it as is.
@@ -103,6 +105,17 @@ def build() -> None:
         data = trimmed(src, target)
         (DIST / "runtime" / f"python-{target}.tar.gz").write_bytes(data)
         print(f"  {target}: {src.stat().st_size // 1_000_000} MB -> {len(data) // 1_000_000} MB")
+
+
+def build_mac_launcher(source: Path, out: Path) -> None:
+    """H2Sync.app's executable has to be a real program, not a script, or macOS
+    won't let it read the card (see launcher.c). Universal, so one app runs on
+    Apple silicon and Intel; the linker signs it ad hoc."""
+    if not shutil.which("clang"):
+        sys.exit("building the macOS launcher needs clang (xcode-select --install)")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["clang", "-O2", "-Wall", "-arch", "arm64", "-arch", "x86_64",
+                    "-mmacosx-version-min=11.0", "-o", str(out), str(source)], check=True)
 
 
 def install(dest_root: Path) -> None:
