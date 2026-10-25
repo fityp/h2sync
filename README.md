@@ -15,6 +15,13 @@ folder) in sync with a [Navidrome](https://www.navidrome.org/) server.
   server doesn't have are left where they are.
 - **Nothing changes until you confirm.** Each run shows a plan first: what will
   be copied, moved and removed, how long it will take, and whether it fits.
+- **Changing servers doesn't wipe the device.** Point H2Sync at a new address
+  or a different Subsonic server and it matches the files already on the device
+  to the new server's songs, keeps your choices, and keeps a chosen playlist
+  the server doesn't have (suggesting its new name) until you untick it. In
+  the playlist list you can untick the old playlists and tick the new ones.
+  Songs the new server doesn't have stay unless you ask for them to go, and a
+  sync that would remove much of the device asks first.
 
 ## Portable
 
@@ -52,7 +59,8 @@ From source, with Python 3.10+ and Tk:
 ```
 python3 h2sync.py            # window
 python3 h2sync.py plan       # print the plan
-python3 h2sync.py sync       # sync in the terminal (--yes to skip the prompt)
+python3 h2sync.py sync       # sync in the terminal (--yes to skip the prompt,
+                             #   --remove-gone to drop songs the server no longer has)
 python3 h2sync.py list       # server playlists and which ones sync
 ```
 

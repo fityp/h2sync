@@ -20,6 +20,16 @@ A sync run, in order:
    nothing chosen uses any more are deleted, as are byte-identical
    duplicates of songs already in the layout.
 
+When the server changes (a new address, another server, or a rescan that
+gives songs new ids), the device is reconciled instead of re-synced: synced
+files are matched to the new songs by size and type, choices saved for the
+last server carry over, chosen albums and tracks are found again by name, and
+a chosen playlist the server doesn't have keeps its songs and file on the
+device until it's unticked (with its likely new name suggested). Synced songs
+the server doesn't have at all are kept unless removal is asked for
+(--remove-gone, or the box in the window), and a sync that would remove much
+of the device asks first.
+
 Nothing is changed until a run is confirmed (UI button, or the CLI prompt).
 
 Everything H2Sync keeps lives in two places, both portable:
@@ -29,7 +39,7 @@ Everything H2Sync keeps lives in two places, both portable:
 
 Usage:
   h2sync.py [ui]                  window: pick device and server, plan, sync
-  h2sync.py sync [--yes]          same run in the terminal
+  h2sync.py sync [--yes] [--remove-gone]   same run in the terminal
   h2sync.py plan                  print the plan and exit
   h2sync.py list                  server playlists and albums, and which ones sync
 Options: --home DIR, --device PATH, --server NAME
@@ -98,8 +108,10 @@ DEVICE_DEFAULTS = {
     "device_clock": "local",
     "min_play_fraction": 0.5,
     "min_play_seconds": 240,
-    # server key -> {"names": [...], "patterns": [...], "albums": [album ids], "tracks": [song ids]}
+    # server key -> {"names": [...], "patterns": [...], "albums": [album ids], "tracks": [song ids],
+    #                "labels": {album or song id: "Artist - Album" / "Artist - Title"}}
     "playlists": {},
+    "last_server": None,  # server key whose choices were saved last
 }
 
 
@@ -210,17 +222,37 @@ SELECTION_KEYS = ("names", "patterns", "albums", "tracks")
 
 def playlist_selection(device_settings: dict, server: dict) -> dict:
     """What this device keeps from this server: playlists by name or name
-    pattern, whole albums by id, and single tracks by song id."""
-    sel = device_settings["playlists"].get(server_key(server)) or {}
-    return {k: list(sel.get(k, [])) for k in SELECTION_KEYS}
+    pattern, whole albums by id, and single tracks by song id.
+
+    A server the device has no choices for yet (a new address, or a new
+    server) starts from the choices saved last, marked with "inherited", so
+    the device keeps what it has until they're reviewed."""
+    stored = device_settings["playlists"]
+    sel, inherited = stored.get(server_key(server)), None
+    if sel is None and stored:
+        inherited = device_settings.get("last_server")
+        if inherited not in stored:
+            inherited = next(reversed(stored))
+        sel = stored[inherited]
+    sel = sel or {}
+    out = {k: list(sel.get(k, [])) for k in SELECTION_KEYS}
+    out["labels"] = dict(sel.get("labels", {}))
+    out["inherited"] = inherited
+    return out
 
 
-def save_selection(device: Path, server: dict, **changes) -> None:
-    """Updates part of the selection; the parts not given are kept."""
+def save_selection(device: Path, server: dict, labels: dict | None = None, **changes) -> None:
+    """Updates part of the selection; the parts not given are kept. labels
+    names chosen albums and tracks, so they can be found again by name when
+    the server gives them new ids."""
     ds = load_device_settings(device)
     sel = playlist_selection(ds, server)
     sel.update({k: sorted(set(v)) if k != "patterns" else list(v) for k, v in changes.items()})
+    keep = set(sel["albums"]) | set(sel["tracks"])
+    sel["labels"] = {k: v for k, v in {**sel["labels"], **(labels or {})}.items() if k in keep}
+    sel.pop("inherited", None)
     ds["playlists"][server_key(server)] = sel
+    ds["last_server"] = server_key(server)
     save_device_settings(device, ds)
 
 
@@ -230,6 +262,32 @@ def nothing_selected(selection: dict) -> bool:
 
 def selected(name: str, selection: dict) -> bool:
     return name in selection["names"] or any(fnmatch.fnmatchcase(name, p) for p in selection["patterns"])
+
+
+PLAYLIST_PREFIX = re.compile(r"^[^-·:]{1,40}?\s+[-·:]\s+")
+
+
+def playlist_core(name: str) -> str:
+    """A playlist name without an owner prefix such as "fityp - " or
+    "Cassette · ", for spotting the same playlist under another server's name."""
+    folded = unicodedata.normalize("NFKC", name).casefold().strip()
+    return PLAYLIST_PREFIX.sub("", folded, count=1)
+
+
+def renamed_playlist(name: str, server_names: list[str]) -> str | None:
+    """The one server playlist that looks like `name` under another prefix."""
+    core = playlist_core(name)
+    hits = [n for n in server_names if n != name and playlist_core(n) == core]
+    return hits[0] if len(hits) == 1 else None
+
+
+def read_device_playlist(device: Path, rel: str) -> list[str]:
+    """Paths (device-relative) listed in one of H2Sync's .m3u8 files."""
+    try:
+        text = (device / rel).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    return [line.strip().lstrip("/") for line in text.splitlines() if line.strip() and not line.startswith("#")]
 
 
 def make_cfg(device: Path, server: dict) -> dict:
@@ -758,6 +816,7 @@ class Run:
         self.plan_data: dict | None = None
         self.manifest: dict | None = None
         self.library: list[dict] | None = None
+        self.remove_orphans = False  # also delete synced songs the server no longer has
         self.state = {
             "version": 0,
             "phase": "planning",
@@ -828,7 +887,10 @@ class Run:
                 by_size[(int(song["size"]), (song.get("suffix") or "").lower())].append(song)
 
         self.update(step="Reading playlists")
-        chosen = [p for p in self.api.playlists() if selected(p["name"], cfg["selection"])]
+        server_playlists = self.api.playlists()
+        server_names = [p["name"] for p in server_playlists]
+        chosen = [p for p in server_playlists if selected(p["name"], cfg["selection"])]
+        missing_names = sorted(set(cfg["selection"]["names"]) - set(server_names), key=str.casefold)
         playlist_tracks: dict[str, list[str]] = {}
         wanted: dict[str, dict] = {}
         for pl in chosen:
@@ -836,16 +898,6 @@ class Run:
             playlist_tracks[pl["name"]] = [e["id"] for e in entries]
             for e in entries:
                 wanted.setdefault(e["id"], by_id.get(e["id"], e))
-
-        # Albums are kept whole by id, so tracks added to one later come along;
-        # single tracks by song id. Ids no longer in the library are skipped.
-        sel = cfg["selection"]
-        whole = set(sel["albums"])
-        picked = [s for s in library if s.get("albumId") in whole]
-        picked += [by_id[t] for t in sel["tracks"] if t in by_id and by_id[t].get("albumId") not in whole]
-        missing_picks = len(set(sel["tracks"]) - by_id.keys()) + len(whole - {s.get("albumId") for s in picked})
-        for song in picked:
-            wanted.setdefault(song["id"], song)
 
         self.update(step="Scanning the device")
         manifest = load_manifest(device)
@@ -856,11 +908,17 @@ class Run:
         # exact size + type match against the server library.
         located: dict[str, list[tuple[str, int]]] = collections.defaultdict(list)
         unmatched_files = []
+        # A synced file whose song id the server no longer has (another server,
+        # or the same one after a rescan) is looked up again the same way, and
+        # keeps being a synced file under its new id.
+        rekey: dict[str, str] = {}  # old song id -> new song id
         for rel, size in scan_device_audio(device).items():
             sid = by_manifest_path.get(fold(rel))
-            if sid is None:
+            if sid is None or sid not in by_id:
                 candidates = by_size.get((size, rel.rsplit(".", 1)[-1].lower()), [])
-                if len(candidates) == 1:
+                if len(candidates) == 1 and (sid is None or candidates[0]["id"] not in manifest["songs"]):
+                    if sid is not None:
+                        rekey[sid] = candidates[0]["id"]
                     sid = candidates[0]["id"]
             if sid is None:
                 unmatched_files.append(rel)
@@ -870,9 +928,10 @@ class Run:
         moves, duplicates, adopt = [], [], {}
         layout: dict[str, dict] = {}  # song id -> where it will be after organizing
         taken: set[str] = set()
+        old_id = {new: old for old, new in rekey.items()}
         for sid, copies in located.items():
             song = by_id.get(sid)
-            entry = manifest["songs"].get(sid)
+            entry = manifest["songs"].get(sid) or manifest["songs"].get(old_id.get(sid, ""))
             # A copy H2Sync did not write means you have it yourself: keep it,
             # even if a synced copy of the same song exists too.
             own_copy = any(fold(rel) not in by_manifest_path for rel, _ in copies)
@@ -896,6 +955,49 @@ class Run:
                 adopt[sid] = keep_copy[0]
             layout[sid] = {"path": target, "size": keep_copy[1], "origin": origin}
 
+        # Albums are kept whole by id, so tracks added to one later come along;
+        # single tracks by song id. An id the server no longer has is found
+        # again through a re-identified file or by its saved name.
+        sel = cfg["selection"]
+        labels = {k: unicodedata.normalize("NFKC", v).casefold() for k, v in sel.get("labels", {}).items()}
+        album_ids = {s.get("albumId") for s in library}
+        by_album_label = collections.defaultdict(set)
+        by_song_label = collections.defaultdict(set)
+        for s_ in library:
+            by_album_label[unicodedata.normalize("NFKC", album_label(s_)).casefold()].add(s_.get("albumId"))
+            by_song_label[unicodedata.normalize("NFKC", song_label(s_)).casefold()].add(s_["id"])
+        repicked: dict[str, str] = {}
+
+        def refind(pick: str, known: set, index: dict) -> str | None:
+            if pick in known:
+                return pick
+            hit = rekey.get(pick)
+            if not hit and pick in labels and len(index.get(labels[pick], ())) == 1:
+                hit = next(iter(index[labels[pick]]))
+            if hit:
+                repicked[pick] = hit
+            return hit
+
+        whole = {a for a in (refind(a, album_ids, by_album_label) for a in sel["albums"]) if a}
+        track_picks = {t for t in (refind(t, by_id.keys(), by_song_label) for t in sel["tracks"]) if t}
+        missing_picks = len(sel["albums"]) + len(sel["tracks"]) - len(whole) - len(track_picks)
+        picked = [s_ for s_ in library if s_.get("albumId") in whole]
+        picked += [by_id[t] for t in sorted(track_picks) if by_id[t].get("albumId") not in whole]
+        for song in picked:
+            wanted.setdefault(song["id"], song)
+
+        # A chosen playlist the server doesn't have (renamed, or another
+        # server) keeps its songs and its file on the device until it's unticked.
+        path_sid = {fold(rel): sid for sid, copies in located.items() for rel, _ in copies}
+        kept_playlists, protected = [], set()
+        for name in missing_names:
+            rel = manifest["playlists"].get(name)
+            ids = [path_sid[fold(r)] for r in read_device_playlist(device, rel)
+                   if fold(r) in path_sid] if rel else []
+            protected.update(ids)
+            kept_playlists.append({"name": name, "file": rel, "ids": ids,
+                                   "suggestion": renamed_playlist(name, server_names)})
+
         downloads = []
         for sid, song in wanted.items():
             if sid in layout:
@@ -908,8 +1010,15 @@ class Run:
                               "label": song_label(song)})
 
         deletions = [
-            {"id": sid, "path": e["path"], "size": e["size"], "label": song_label(by_id.get(sid, {"id": sid}))}
-            for sid, e in layout.items() if e["origin"] == "sync" and sid not in wanted
+            {"id": sid, "path": e["path"], "size": e["size"], "label": song_label(by_id[sid])}
+            for sid, e in layout.items()
+            if e["origin"] == "sync" and sid not in wanted and sid in by_id and sid not in protected
+        ]
+        # Synced songs the server doesn't have at all stay unless you ask
+        # for them to go: the server may only be missing them for now.
+        orphans = [
+            {"id": sid, "path": e["path"], "size": e["size"], "label": Path(e["path"]).stem}
+            for sid, e in layout.items() if e["origin"] == "sync" and sid not in by_id and sid not in protected
         ]
 
         covers = []
@@ -933,7 +1042,7 @@ class Run:
             "new": sum(1 for i in ids if i not in layout),
         } for name, ids in playlist_tracks.items()]
         stale_playlists = [{"name": n, "file": f} for n, f in manifest["playlists"].items()
-                           if n not in playlist_tracks]
+                           if n not in playlist_tracks and n not in missing_names]
         by_album: dict[str, list[dict]] = collections.defaultdict(list)
         for song in picked:
             by_album[song.get("albumId") or song["id"]].append(song)
@@ -947,8 +1056,8 @@ class Run:
         # Plays from the playback log. Paths may be from before this run's
         # moves, so every old and new path maps to its song.
         log_files, entries = parse_playback_logs(device)
-        path_to_id = {fold(k): v for k, v in manifest["history"].items()}
-        path_to_id.update({fold(e["path"]): sid for sid, e in manifest["songs"].items()})
+        path_to_id = {fold(k): rekey.get(v, v) for k, v in manifest["history"].items()}
+        path_to_id.update({fold(e["path"]): rekey.get(sid, sid) for sid, e in manifest["songs"].items()})
         for sid, copies in located.items():
             for rel, _ in copies:
                 path_to_id[fold(rel)] = sid
@@ -965,7 +1074,7 @@ class Run:
                 already += 1
                 continue
             sid = path_to_id.get(fold(rel))
-            if not sid:
+            if not sid or sid not in by_id:
                 unknown.append(rel)
                 continue
             utc = to_utc_epoch(ts, cfg["device_clock"])
@@ -986,7 +1095,9 @@ class Run:
             "deletions": deletions, "covers": covers, "playlists": playlists,
             "stale_playlists": stale_playlists, "scrobbles": scrobbles,
             "log_files": [str(p) for p in log_files],
+            "rekey": rekey, "orphans": orphans, "kept_playlists": kept_playlists, "repicked": repicked,
         }
+        synced = sum(1 for e in layout.values() if e["origin"] == "sync")
         plan = {
             "rockbox": rockbox,
             "library_songs": len(library),
@@ -995,7 +1106,15 @@ class Run:
             "albums": albums,
             "device_albums": device_albums,
             "missing_picks": missing_picks,
+            "repicked": len(repicked),
             "stale_playlists": stale_playlists,
+            "missing_playlists": [{"name": k["name"], "on_device": bool(k["file"]), "tracks": len(k["ids"]),
+                                   "suggestion": k["suggestion"]} for k in kept_playlists],
+            "inherited": sel.get("inherited"),
+            "reidentified": len(rekey),
+            "orphans": len(orphans),
+            "orphan_bytes": sum(o["size"] for o in orphans),
+            "orphan_items": [{"label": o["label"], "path": o["path"], "size": o["size"]} for o in orphans[:500]],
             "tracks_total": len(wanted),
             "on_device": sum(1 for sid in wanted if sid in layout),
             "downloads": len(downloads),
@@ -1005,7 +1124,9 @@ class Run:
             "moves": len(moves),
             "move_items": [{"from": m["from"], "to": m["to"]} for m in moves[:500]],
             "kept_files": sum(1 for e in layout.values() if e["origin"] == "keep"),
-            "synced_files": sum(1 for e in layout.values() if e["origin"] == "sync"),
+            "synced_files": synced,
+            # A sync that would clear out much of the device asks first.
+            "big_removal": len(deletions) >= 50 and len(deletions) >= 0.3 * max(synced, 1),
             "duplicates": len(duplicates),
             "duplicate_items": [{"path": d["path"], "size": d["size"]} for d in duplicates[:300]],
             "deletions": len(deletions),
@@ -1021,7 +1142,7 @@ class Run:
             },
             "fits": download_bytes < usage.free + freed - 50 * 1000 * 1000,
             "nothing_to_do": not (scrobbles or moves or downloads or deletions or duplicates
-                                  or covers or stale_playlists)
+                                  or covers or stale_playlists or rekey or repicked)
                              and all((device / p["file"]).exists() for p in playlists),
         }
         self.update(plan=plan, phase="ready", step="Ready")
@@ -1124,6 +1245,19 @@ class Run:
                     shutil.move(str(f), archive / f"{f.stem}-{stamp}.log")
 
     def _organize(self, p: dict, manifest: dict, result: dict) -> None:
+        for old, new in p["rekey"].items():
+            if old in manifest["songs"]:
+                manifest["songs"][new] = manifest["songs"].pop(old)
+        if p["rekey"]:
+            manifest["history"] = {k: p["rekey"].get(v, v) for k, v in manifest["history"].items()}
+            self.log(f"Matched {len(p['rekey'])} synced files to the server's new song ids", "ok")
+        sel = self.cfg["selection"]
+        if p["repicked"] or sel.get("inherited"):
+            ids = p["repicked"]
+            labels = {ids.get(k, k): v for k, v in sel.get("labels", {}).items()}
+            save_selection(self.device, {"user": self.cfg["user"], "url": self.cfg["server"]}, labels=labels,
+                           albums=[ids.get(a, a) for a in sel["albums"]],
+                           tracks=[ids.get(t, t) for t in sel["tracks"]])
         for sid, rel in p["adopt"].items():
             manifest["songs"][sid] = {**p["layout"][sid], "path": rel}
             manifest["history"][rel] = sid
@@ -1289,6 +1423,14 @@ class Run:
             self.log(f"Added {result['covers']} album covers", "ok")
 
     def _playlists(self, p: dict, manifest: dict, result: dict) -> None:
+        # A kept playlist (chosen, but not on the server) follows its files
+        # if they moved.
+        for kp in p["kept_playlists"]:
+            if not kp["file"] or not (self.device / kp["file"]).exists():
+                continue
+            lines = ["#EXTM3U"] + ["/" + manifest["songs"][sid]["path"] for sid in kp["ids"]
+                                   if sid in manifest["songs"]]
+            (self.device / kp["file"]).write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
         if not p["playlists"]:
             return
         self.update(phase="playlists", step="Writing playlists")
@@ -1316,7 +1458,7 @@ class Run:
             (self.device / s["file"]).unlink(missing_ok=True)
             manifest["playlists"].pop(s["name"], None)
             self.log(f"Removed playlist {s['file']}", "ok")
-        for d in p["deletions"]:
+        for d in p["deletions"] + (p["orphans"] if self.remove_orphans else []):
             (self.device / d["path"]).unlink(missing_ok=True)
             manifest["songs"].pop(d["id"], None)
             result["deleted"] += 1
@@ -1406,6 +1548,36 @@ class Terminal:
         self.live = len(lines)
 
 
+def plural(n: int, word: str, many: str | None = None) -> str:
+    return f"{n} {word if n == 1 else many or word + 's'}"
+
+
+def plan_notes(plan: dict) -> list[str]:
+    """What changed on the server side since the device was last synced, in
+    words for both the window and the terminal."""
+    notes = []
+    if plan["inherited"]:
+        notes.append(f"Using the choices saved for {plan['inherited']}. They're saved for this server "
+                     "when you sync or change them.")
+    if plan["reidentified"]:
+        notes.append(f"{plural(plan['reidentified'], 'synced song')} got new ids on this server and "
+                     "{} matched by {} files; nothing is copied again.".format(
+                         "was" if plan["reidentified"] == 1 else "were",
+                         "its" if plan["reidentified"] == 1 else "their"))
+    for m in plan["missing_playlists"]:
+        where = (f"its {plural(m['tracks'], 'song')} and playlist file stay on the device until you untick it"
+                 if m["on_device"] else "untick it to stop looking for it")
+        hint = f" It looks like “{m['suggestion']}” now." if m["suggestion"] else ""
+        notes.append(f"Chosen playlist “{m['name']}” isn't on the server: {where}.{hint}")
+    if plan["repicked"]:
+        notes.append(f"{plural(plan['repicked'], 'chosen album or track', 'chosen albums or tracks')} "
+                     "got new ids on the server and "
+                     "{} found again.".format("was" if plan["repicked"] == 1 else "were"))
+    if plan["missing_picks"]:
+        notes.append(f"{plan['missing_picks']} chosen albums or tracks are no longer on the server.")
+    return notes
+
+
 def print_plan(state: dict) -> None:
     plan, dev = state["plan"], state["device"]
     link = dev.get("link", {})
@@ -1427,13 +1599,16 @@ def print_plan(state: dict) -> None:
     rows.append(("Chosen", f"{len(plan['playlists'])} playlists · {whole} albums · "
                  f"{sum(a['tracks'] for a in plan['albums'] if not a['whole'])} single tracks · "
                  f"{plan['tracks_total']} tracks in all · {plan['on_device']} already on the device"))
-    if plan["missing_picks"]:
-        rows.append(("Note", f"{plan['missing_picks']} chosen albums or tracks are no longer on the server"))
+    for note in plan_notes(plan):
+        rows.append(("Note", note))
     rows.append(("Copy", f"{plan['downloads']} tracks · {fmt_bytes(plan['download_bytes'])}"
                  + (f" · about {fmt_duration(plan['estimate_s'])}" if plan["estimate_s"] else "")))
     if plan["deletions"] or plan["duplicates"] or plan["stale_playlists"]:
         rows.append(("Remove", f"{plan['deletions']} unused synced files · {plan['duplicates']} duplicate copies"
                      f" · {len(plan['stale_playlists'])} old playlists"))
+    if plan["orphans"]:
+        rows.append(("Gone", f"{plural(plan['orphans'], 'synced song')} ({fmt_bytes(plan['orphan_bytes'])}) "
+                     "no longer on the server: kept (sync --remove-gone removes them)"))
     if plan["covers"]:
         rows.append(("Covers", f"{plan['covers']} albums get cover.jpg"))
     if not plan["fits"]:
@@ -1444,7 +1619,7 @@ def print_plan(state: dict) -> None:
     print()
 
 
-def run_terminal(cfg: dict, api: Subsonic, assume_yes: bool, plan_only: bool) -> int:
+def run_terminal(cfg: dict, api: Subsonic, assume_yes: bool, plan_only: bool, remove_gone: bool = False) -> int:
     run, term = Run(cfg, api), Terminal()
     run.listeners.append(lambda e: term.line(f"  {e['text']}"))
     planner = threading.Thread(target=plan_worker, args=(run,), daemon=True)
@@ -1465,6 +1640,14 @@ def run_terminal(cfg: dict, api: Subsonic, assume_yes: bool, plan_only: bool) ->
         return 0
     if not state["plan"]["fits"]:
         return 1
+    run.remove_orphans = remove_gone
+    plan = state["plan"]
+    removing = plan["deletions"] + (plan["orphans"] if remove_gone else 0)
+    if plan["big_removal"] or (remove_gone and plan["orphans"] >= 50):
+        print(f"  This removes {removing} of the {plan['synced_files']} synced songs on the device.")
+        if assume_yes:
+            print("  Not starting with --yes: run it without --yes to confirm.")
+            return 1
     if not assume_yes and input("Start sync? [y/N] ").strip().lower() not in ("y", "yes"):
         return 0
     worker = start_execution(run)
@@ -1532,6 +1715,8 @@ def main() -> int:
     parser.add_argument("--device", help="device or folder to sync")
     parser.add_argument("--server", help="server name from settings")
     parser.add_argument("--yes", action="store_true", help="sync: start without asking")
+    parser.add_argument("--remove-gone", action="store_true",
+                        help="sync: also remove synced songs the server no longer has")
     args = parser.parse_args()
 
     if sys.stdout is None:  # pythonw on Windows: keep a log for troubleshooting
@@ -1577,7 +1762,7 @@ def main() -> int:
         if not device:
             raise SyncError("no device: pass --device")
         settings.remember(device, server)
-        return run_terminal(make_cfg(device, server), api, args.yes, args.command == "plan")
+        return run_terminal(make_cfg(device, server), api, args.yes, args.command == "plan", args.remove_gone)
     except SyncError as exc:
         print(f"error: {exc}")
         return 1

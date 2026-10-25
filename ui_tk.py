@@ -13,10 +13,11 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, font as tkfont, messagebox, ttk
 
-from h2sync import (APP_NAME, Run, Settings, Subsonic, SyncError, album_artist, album_order,
+from h2sync import (APP_NAME, Run, Settings, Subsonic, SyncError, album_artist, album_label, album_order,
                     eject_device, fmt_bytes, fmt_duration, list_volumes, load_device_settings,
-                    login_token, make_cfg, normalize_url, nothing_selected, plan_worker,
-                    playlist_selection, save_selection, selected, start_execution, volume_label)
+                    load_manifest, login_token, make_cfg, normalize_url, nothing_selected, plan_notes,
+                    plan_worker, plural, playlist_selection, read_device_playlist, renamed_playlist,
+                    save_selection, selected, song_label, start_execution, volume_label)
 
 POLL_MS = 200
 RUNNING = ["scrobbles", "organize", "transfer", "covers", "playlists", "cleanup"]
@@ -239,6 +240,9 @@ class Window:
             "close": ttk.Button(self.actions, text="Close", command=self.on_close),
         }
         self.hint = ttk.Label(self.actions, style="Sub.TLabel")
+        self.remove_gone = tk.BooleanVar(value=False)
+        self.gone_box = ttk.Checkbutton(self.actions, variable=self.remove_gone,
+                                        command=lambda: self.run and self._render_actions(self.run.snapshot()))
 
         # Activity
         logf = ttk.LabelFrame(outer, text="Activity", padding=6)
@@ -339,6 +343,8 @@ class Window:
             self.album_summary.configure(text="")
             return
         parts = sel["names"] + [f"names matching “{p}”" for p in sel["patterns"]]
+        if sel["inherited"] and parts:
+            parts.insert(0, f"(saved for {sel['inherited']})")
         if not parts:
             self.playlist_summary.configure(text="None chosen for this device yet",
                                             foreground=AMBER if nothing_selected(sel) else "gray")
@@ -398,6 +404,7 @@ class Window:
             in_thread(plan_worker, self.run)
         self.plan_shown = None
         self.seen_version = -1
+        self.remove_gone.set(False)
 
     # ------------------------------------------------ dialogs
 
@@ -492,65 +499,105 @@ class Window:
         dlg.grab_set()
 
     def playlist_dialog(self):
+        """Server playlists next to the ones already on the device. A chosen
+        playlist the server doesn't have (renamed, or after a server change)
+        is listed too, so it can be unticked or swapped for its new name."""
         if self.phase() not in IDLE or not (self.device and self.server and self.server.get("token")):
             return
         device, server = self.device, self.server
         dlg = tk.Toplevel(self.root)
         dlg.title(f"Playlists for {volume_label(device)}")
         dlg.transient(self.root)
-        dlg.geometry("520x560")
+        dlg.geometry("640x600")
         frm = ttk.Frame(dlg, padding=16)
         frm.pack(fill="both", expand=True)
-        ttk.Label(frm, wraplength=480, justify="left",
+        ttk.Label(frm, wraplength=600, justify="left",
                   text=f"Playlists from {server['name']} to keep on {volume_label(device)}. "
-                       "Click a playlist to tick or untick it.").pack(anchor="w")
-        tree = ttk.Treeview(frm, columns=("on", "name", "songs"), show="headings", height=14)
-        tree.heading("on", text="")
-        tree.heading("name", text="Playlist")
-        tree.heading("songs", text="Songs")
-        tree.column("on", width=36, anchor="center", stretch=False)
-        tree.column("name", width=340)
-        tree.column("songs", width=70, anchor="e", stretch=False)
+                       "Click a playlist to tick or untick it. Unticked playlists leave the device "
+                       "with the songs only they needed.").pack(anchor="w")
+        tree = ttk.Treeview(frm, columns=("on", "name", "songs", "card"), show="headings", height=14)
+        for col, text, width, anchor, stretch in (("on", "", 36, "center", False), ("name", "Playlist", 300, "w", True),
+                                                  ("songs", "Songs", 60, "e", False),
+                                                  ("card", "On the device", 200, "w", False)):
+            tree.heading(col, text=text, anchor=anchor if col != "name" else "w")
+            tree.column(col, width=width, anchor=anchor, stretch=stretch)
+        tree.tag_configure("gone", foreground=AMBER)
         tree.pack(fill="both", expand=True, pady=(8, 8))
         ttk.Label(frm, text="Also include every playlist whose name matches (e.g. “fityp - *”, comma separated):",
-                  wraplength=480, justify="left").pack(anchor="w")
+                  wraplength=600, justify="left").pack(anchor="w")
         pattern = ttk.Entry(frm)
         pattern.pack(fill="x", pady=(4, 8))
-        status = ttk.Label(frm, text="Loading playlists…", style="Detail.TLabel")
+        status = ttk.Label(frm, text="Loading playlists…", style="Detail.TLabel", wraplength=600, justify="left")
         status.pack(anchor="w")
         btns = ttk.Frame(frm)
-        btns.pack(anchor="e", pady=(8, 0))
+        btns.pack(fill="x", pady=(8, 0))
+        swap = ttk.Button(btns, text="Use the new names")
 
         ds = load_device_settings(device)
         sel = playlist_selection(ds, server)
+        manifest = load_manifest(device)
+        on_card = dict(manifest["playlists"])
         pattern.insert(0, ", ".join(sel["patterns"]))
         ticked: set[str] = set(sel["names"])
-
-        def mark(name):
-            return "☑" if name in ticked else ("◐" if selected(name, {"names": [], "patterns": patterns()}) else "☐")
+        known = {"server": []}  # server playlist names, once loaded
 
         def patterns():
             return [p.strip() for p in pattern.get().split(",") if p.strip()]
 
+        def mark(name):
+            return "☑" if name in ticked else ("◐" if selected(name, {"names": [], "patterns": patterns()}) else "☐")
+
+        def swaps() -> dict[str, str]:
+            """Ticked playlists the server lacks -> the server playlist they became."""
+            out = {}
+            for name in ticked - set(known["server"]):
+                new = renamed_playlist(name, known["server"])
+                if new:
+                    out[name] = new
+            return out
+
         def redraw(*_):
             for iid in tree.get_children():
                 tree.set(iid, "on", mark(tree.set(iid, "name")))
+            pending = swaps()
+            swap.configure(text=f"Use the new names ({len(pending)})")
+            swap.state(["!disabled"] if pending else ["disabled"])
 
         def toggle(event):
             iid = tree.identify_row(event.y)
-            if not iid:
+            if not iid or tree.identify_region(event.x, event.y) == "heading":
                 return
-            name = tree.set(iid, "name")
-            ticked.symmetric_difference_update({name})
+            ticked.symmetric_difference_update({tree.set(iid, "name")})
+            redraw()
+
+        def use_new_names():
+            for old, new in swaps().items():
+                ticked.discard(old)
+                ticked.add(new)
             redraw()
 
         def loaded(items, err):
             if err:
                 status.configure(text=err, foreground=RED)
                 return
-            for p in sorted(items, key=lambda p: p["name"].lower()):
-                tree.insert("", "end", values=(mark(p["name"]), p["name"], p.get("songCount", 0)))
-            status.configure(text="☑ chosen   ◐ included by a name pattern", foreground="gray")
+            known["server"] = [p["name"] for p in items]
+            rows = [(p["name"], p.get("songCount", 0), "on the device" if p["name"] in on_card else "", ())
+                    for p in items]
+            gone = (ticked | set(on_card)) - set(known["server"])
+            for name in gone:
+                new = renamed_playlist(name, known["server"])
+                where = "on the device · " if name in on_card else ""
+                tracks = len(read_device_playlist(device, on_card[name])) if name in on_card else ""
+                rows.append((name, tracks, f"{where}not on the server" + (f" · now “{new}”?" if new else ""),
+                             ("gone",)))
+            for name, songs, card, tags in sorted(rows, key=lambda r: (not r[3], r[0].casefold())):
+                tree.insert("", "end", values=(mark(name), name, songs, card), tags=tags)
+            text = "☑ chosen   ◐ included by a name pattern"
+            if gone:
+                text += (f"\n{len(gone)} playlists aren't on {server['name']} (listed first). A ticked one keeps "
+                         "its songs on the device until you untick it.")
+            status.configure(text=text, foreground="gray")
+            redraw()
 
         def load():
             try:
@@ -570,8 +617,11 @@ class Window:
 
         tree.bind("<Button-1>", toggle)
         pattern.bind("<KeyRelease>", redraw)
-        ttk.Button(btns, text="Cancel", command=dlg.destroy).pack(side="left", padx=(0, 6))
-        ttk.Button(btns, text="Save", command=save, default="active").pack(side="left")
+        swap.configure(command=use_new_names)
+        swap.state(["disabled"])
+        swap.pack(side="left")
+        ttk.Button(btns, text="Save", command=save, default="active").pack(side="right")
+        ttk.Button(btns, text="Cancel", command=dlg.destroy).pack(side="right", padx=(0, 6))
         dlg.bind("<Escape>", lambda e: dlg.destroy())
         dlg.grab_set()
         in_thread(load)
@@ -858,7 +908,9 @@ class Window:
 
         def save():
             try:
-                save_selection(device, server, albums=whole, tracks=tracks)
+                labels = {s.get("albumId"): album_label(s) for s in lib["songs"].values() if s.get("albumId") in whole}
+                labels.update({t: song_label(lib["songs"][t]) for t in tracks if t in lib["songs"]})
+                save_selection(device, server, albums=whole, tracks=tracks, labels=labels)
             except OSError as exc:
                 messagebox.showerror("Couldn't save", str(exc), parent=dlg)
                 return
@@ -885,8 +937,18 @@ class Window:
         if not self.run:
             return
         st = self.run.state
-        if st["phase"] != "ready" or not st["plan"] or st["plan"]["nothing_to_do"] or not st["plan"]["fits"]:
+        p = st["plan"]
+        gone = bool(p and p["orphans"] and self.remove_gone.get())
+        if st["phase"] != "ready" or not p or (p["nothing_to_do"] and not gone) or not p["fits"]:
             return
+        removing = p["deletions"] + (p["orphans"] if gone else 0)
+        if (p["big_removal"] or (gone and p["orphans"] >= 50)) and not messagebox.askyesno(
+                "Remove a lot of music?",
+                f"This sync removes {removing} of the {p['synced_files']} songs H2Sync copied to "
+                f"{self.device_name()}. Check the Remove tab first if that isn't what you expect.\n\n"
+                "Start the sync?", icon="warning", default="no", parent=self.root):
+            return
+        self.run.remove_orphans = gone
         self.run.update(phase="scrobbles", step="Starting")
         start_execution(self.run)
 
@@ -990,8 +1052,7 @@ class Window:
         if ph == "ready" and p:
             if nothing_selected(p["selection"]):
                 info.append("Nothing chosen for this device yet: press Choose… next to Playlists or Albums.")
-            if p.get("missing_picks"):
-                info.append(f"{p['missing_picks']} chosen albums or tracks are no longer on the server.")
+            info += plan_notes(p)
             if not p["rockbox"]:
                 info.append(f"{name} has no .rockbox folder, so there are no plays to send.")
             elif not p["scrobbles"]["logging"]:
@@ -1105,7 +1166,9 @@ class Window:
         fill("To copy", [(x["label"], fmt_bytes(x["size"])) for x in p["download_items"]], p["downloads"])
         fill("Organize", [(x["from"], x["to"]) for x in p["move_items"]], p["moves"])
         fill("Remove", [(x["label"], "no longer chosen") for x in p["deletion_items"]]
-             + [(x["path"], "duplicate copy") for x in p["duplicate_items"]], p["deletions"] + p["duplicates"])
+             + [(x["path"], "duplicate copy") for x in p["duplicate_items"]]
+             + [(x["path"], "not on the server: kept unless you tick “Also remove”") for x in p["orphan_items"]],
+             p["deletions"] + p["duplicates"] + p["orphans"])
         fill("Not on server", [(x,) for x in p["unmatched_items"]], p["unmatched_files"])
 
     def _render_progress(self, st):
@@ -1160,12 +1223,14 @@ class Window:
         for b in self.btn.values():
             b.pack_forget()
         self.hint.pack_forget()
+        self.gone_box.pack_forget()
         self.btn["eject"].configure(text=f"Eject {self.device_name()}")
         can_eject = bool(self.device) and not d.get("ejected")
         show, hint = [], ""
         if ph == "ready" and p:
-            if p["nothing_to_do"]:
-                hint = "Everything is already in sync."
+            if p["nothing_to_do"] and not (p["orphans"] and self.remove_gone.get()):
+                hint = "Everything is already in sync." + (" Tick the box to remove the songs the server "
+                                                            "no longer has." if p["orphans"] else "")
             else:
                 show.append("start")
                 self.btn["start"].state(["!disabled"] if p["fits"] else ["disabled"])
@@ -1185,6 +1250,10 @@ class Window:
             show = (["eject"] if can_eject else []) + ["replan", "close"]
         for key in show:
             self.btn[key].pack(side="left", padx=(0, 8))
+        if ph == "ready" and p and p["orphans"]:
+            self.gone_box.configure(text=f"Also remove {plural(p['orphans'], 'synced song')} the server no longer "
+                                         f"has ({fmt_bytes(p['orphan_bytes'])})")
+            self.gone_box.pack(side="left", padx=(6, 0))
         if hint:
             self.hint.configure(text=hint)
             self.hint.pack(side="left", padx=(6, 0))
