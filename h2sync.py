@@ -268,7 +268,7 @@ PLAYLIST_PREFIX = re.compile(r"^[^-·:]{1,40}?\s+[-·:]\s+")
 
 
 def playlist_core(name: str) -> str:
-    """A playlist name without an owner prefix such as "fityp - " or
+    """A playlist name without an owner prefix such as "alice - " or
     "Cassette · ", for spotting the same playlist under another server's name."""
     folded = unicodedata.normalize("NFKC", name).casefold().strip()
     return PLAYLIST_PREFIX.sub("", folded, count=1)
@@ -407,6 +407,19 @@ def song_label(song: dict) -> str:
 
 def album_label(song: dict) -> str:
     return f"{album_artist(song) or 'Unknown'} - {song.get('album') or 'Unknown Album'}"
+
+
+# Servers spell the same name with different dashes and quotes
+# ("Spider‐Man" against "Spider-Man", "She’s" against "She's").
+LABEL_CHARS = str.maketrans({c: "-" for c in "\u2010\u2011\u2012\u2013\u2014\u2015\u2212"}
+                            | {c: "'" for c in "\u2018\u2019\u201a\u201b\u2032"}
+                            | {c: '"' for c in "\u201c\u201d\u201e\u201f\u2033"})
+
+
+def label_key(label: str) -> str:
+    """A saved album or track name folded for finding it again on a server."""
+    folded = unicodedata.normalize("NFKC", label).translate(LABEL_CHARS).casefold()
+    return " ".join(folded.split())
 
 
 def album_order(song: dict) -> tuple:
@@ -959,13 +972,13 @@ class Run:
         # single tracks by song id. An id the server no longer has is found
         # again through a re-identified file or by its saved name.
         sel = cfg["selection"]
-        labels = {k: unicodedata.normalize("NFKC", v).casefold() for k, v in sel.get("labels", {}).items()}
-        album_ids = {s.get("albumId") for s in library}
+        labels = {k: label_key(v) for k, v in sel.get("labels", {}).items()}
+        album_names = {s_.get("albumId"): album_label(s_) for s_ in library}
         by_album_label = collections.defaultdict(set)
         by_song_label = collections.defaultdict(set)
         for s_ in library:
-            by_album_label[unicodedata.normalize("NFKC", album_label(s_)).casefold()].add(s_.get("albumId"))
-            by_song_label[unicodedata.normalize("NFKC", song_label(s_)).casefold()].add(s_["id"])
+            by_album_label[label_key(album_label(s_))].add(s_.get("albumId"))
+            by_song_label[label_key(song_label(s_))].add(s_["id"])
         repicked: dict[str, str] = {}
 
         def refind(pick: str, known: set, index: dict) -> str | None:
@@ -978,9 +991,15 @@ class Run:
                 repicked[pick] = hit
             return hit
 
-        whole = {a for a in (refind(a, album_ids, by_album_label) for a in sel["albums"]) if a}
-        track_picks = {t for t in (refind(t, by_id.keys(), by_song_label) for t in sel["tracks"]) if t}
-        missing_picks = len(sel["albums"]) + len(sel["tracks"]) - len(whole) - len(track_picks)
+        album_hits = {a: refind(a, album_names.keys(), by_album_label) for a in sel["albums"]}
+        track_hits = {t: refind(t, by_id.keys(), by_song_label) for t in sel["tracks"]}
+        whole = {a for a in album_hits.values() if a}
+        track_picks = {t for t in track_hits.values() if t}
+        lost_picks = [sel.get("labels", {}).get(k, k) for k, v in (album_hits | track_hits).items() if not v]
+        missing_picks = len(lost_picks)
+        # The names of the picks as this server has them, saved with the
+        # selection so a later server change can find them again.
+        pick_labels = {a: album_names[a] for a in whole} | {t: song_label(by_id[t]) for t in track_picks}
         picked = [s_ for s_ in library if s_.get("albumId") in whole]
         picked += [by_id[t] for t in sorted(track_picks) if by_id[t].get("albumId") not in whole]
         for song in picked:
@@ -1096,6 +1115,7 @@ class Run:
             "stale_playlists": stale_playlists, "scrobbles": scrobbles,
             "log_files": [str(p) for p in log_files],
             "rekey": rekey, "orphans": orphans, "kept_playlists": kept_playlists, "repicked": repicked,
+            "pick_labels": pick_labels,
         }
         synced = sum(1 for e in layout.values() if e["origin"] == "sync")
         plan = {
@@ -1106,6 +1126,7 @@ class Run:
             "albums": albums,
             "device_albums": device_albums,
             "missing_picks": missing_picks,
+            "lost_picks": lost_picks,
             "repicked": len(repicked),
             "stale_playlists": stale_playlists,
             "missing_playlists": [{"name": k["name"], "on_device": bool(k["file"]), "tracks": len(k["ids"]),
@@ -1153,9 +1174,10 @@ class Run:
         """Every album on the device, now and after this sync, and why it is there.
         Files the server doesn't have are grouped by their folder.
 
-        One album can have several ids on the server (aurral's playlist copies
-        live in a library of their own), so albums are grouped by artist, title
-        and year, and the fullest copy gives the track count."""
+        One album can have several ids on the server (a tool that builds
+        playlists may keep its own copies in a library of their own), so
+        albums are grouped by artist, title and year, and the fullest copy
+        gives the track count."""
         def name_of(song) -> str:
             return album_label(song) + (f" ({song['year']})" if song.get("year") else "")
 
@@ -1252,10 +1274,12 @@ class Run:
             manifest["history"] = {k: p["rekey"].get(v, v) for k, v in manifest["history"].items()}
             self.log(f"Matched {len(p['rekey'])} synced files to the server's new song ids", "ok")
         sel = self.cfg["selection"]
-        if p["repicked"] or sel.get("inherited"):
+        labels = p["pick_labels"]
+        if p["repicked"] or sel.get("inherited") or any(sel.get("labels", {}).get(k) != v
+                                                        for k, v in labels.items()):
             ids = p["repicked"]
-            labels = {ids.get(k, k): v for k, v in sel.get("labels", {}).items()}
-            save_selection(self.device, {"user": self.cfg["user"], "url": self.cfg["server"]}, labels=labels,
+            save_selection(self.device, {"user": self.cfg["user"], "url": self.cfg["server"]},
+                           labels={**{ids.get(k, k): v for k, v in sel.get("labels", {}).items()}, **labels},
                            albums=[ids.get(a, a) for a in sel["albums"]],
                            tracks=[ids.get(t, t) for t in sel["tracks"]])
         for sid, rel in p["adopt"].items():
@@ -1574,7 +1598,11 @@ def plan_notes(plan: dict) -> list[str]:
                      "got new ids on the server and "
                      "{} found again.".format("was" if plan["repicked"] == 1 else "were"))
     if plan["missing_picks"]:
-        notes.append(f"{plan['missing_picks']} chosen albums or tracks are no longer on the server.")
+        lost = plan.get("lost_picks") or []
+        named = [n for n in lost if not re.fullmatch(r"[\w:.-]{16,}", n)]
+        which = f": {', '.join(named[:5])}{'…' if len(named) > 5 else ''}" if named else ""
+        notes.append("{} no longer on the server{}.".format(
+            plural(plan["missing_picks"], "chosen album or track is", "chosen albums or tracks are"), which))
     return notes
 
 

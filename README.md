@@ -3,6 +3,10 @@
 Keeps a Rockbox player (built for the HIFI WALKER H2, works with any music
 folder) in sync with a [Navidrome](https://www.navidrome.org/) server.
 
+Made to go with [FityP's Opinionated H2 Firmware](https://github.com/fityp/rockbox-h2),
+a Rockbox build for the H2 with Bluetooth audio, and works with stock Rockbox
+too.
+
 - **Playlists to the device.** Choose Navidrome playlists, by name or name
   pattern. Their tracks are copied as the original files into
   `/Music/<Album Artist>/<Album> (<Year>)/<NN> - <Title>.<ext>`, with a

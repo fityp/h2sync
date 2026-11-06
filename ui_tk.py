@@ -523,7 +523,7 @@ class Window:
             tree.column(col, width=width, anchor=anchor, stretch=stretch)
         tree.tag_configure("gone", foreground=AMBER)
         tree.pack(fill="both", expand=True, pady=(8, 8))
-        ttk.Label(frm, text="Also include every playlist whose name matches (e.g. “fityp - *”, comma separated):",
+        ttk.Label(frm, text="Also include every playlist whose name matches (e.g. “alice - *”, comma separated):",
                   wraplength=600, justify="left").pack(anchor="w")
         pattern = ttk.Entry(frm)
         pattern.pack(fill="x", pady=(4, 8))
@@ -682,8 +682,10 @@ class Window:
         btns.pack(anchor="e", pady=(8, 0))
 
         sel = playlist_selection(load_device_settings(device), server)
-        whole: set[str] = set(sel["albums"])
-        tracks: set[str] = set(sel["tracks"])
+        # Picks the server knows by new ids show under those ids, and are saved so.
+        found = known.plan_data["repicked"] if known else {}
+        whole: set[str] = {found.get(a, a) for a in sel["albums"]}
+        tracks: set[str] = {found.get(t, t) for t in sel["tracks"]}
         lib = {"songs": {}, "albums": {}, "artists": {}}  # filled once the library is in
 
         def chosen(song) -> bool:
